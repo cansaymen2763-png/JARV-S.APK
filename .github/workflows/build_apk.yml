@@ -1,14 +1,20 @@
 name: Build JARVIS APK
+
 on: [push, workflow_dispatch]
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unzip and switch to zero-dependency Android build
+
+      - name: Unzip JARVIS project
+        run: unzip -o jarvis_android_apk_builder.zip
+
+      - name: Upgrade to JARVIS Android v4.0 (Full Phone Control + Lockscreen Wake + Recorder + Play Store)
+        working-directory: jarvis_android_apk_builder
         run: |
-          unzip -o jarvis_android_apk_builder.zip
-          cat << 'EOF' > jarvis_android_apk_builder/app/build.gradle
+          cat << 'EOF' > app/build.gradle
           plugins {
               id 'com.android.application'
           }
@@ -19,92 +25,1033 @@ jobs:
                   applicationId "com.jarvis.personalai"
                   minSdk 24
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 4
+                  versionName "4.0"
+              }
+              buildTypes {
+                  release { minifyEnabled false }
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
               }
           }
+          dependencies {
+          }
           EOF
-          cat << 'EOF' > jarvis_android_apk_builder/app/src/main/AndroidManifest.xml
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
               <application
+                  android:allowBackup="true"
                   android:label="J.A.R.V.I.S."
                   android:usesCleartextTraffic="true"
                   android:theme="@android:style/Theme.Black.NoTitleBar">
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
+                      android:launchMode="singleTop"
+                      android:showWhenLocked="true"
+                      android:turnScreenOn="true"
                       android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <service
+                      android:name=".JarvisBackgroundService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:enabled="true"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
               </application>
           </manifest>
           EOF
-          cat << 'EOF' > jarvis_android_apk_builder/app/src/main/java/com/jarvis/personalai/MainActivity.java
+
+          cat << 'EOF' > app/src/main/java/com/jarvis/personalai/JarvisCommandEngine.java
           package com.jarvis.personalai;
+
           import android.Manifest;
-          import android.annotation.SuppressLint;
-          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ApplicationInfo;
           import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.hardware.camera2.CameraManager;
+          import android.media.AudioManager;
+          import android.media.MediaRecorder;
+          import android.net.Uri;
+          import android.os.BatteryManager;
+          import android.os.Environment;
+          import android.provider.AlarmClock;
+          import android.provider.ContactsContract;
+          import android.provider.MediaStore;
+          import android.provider.Settings;
+          import android.view.KeyEvent;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.FileReader;
+          import java.net.URLEncoder;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          public class JarvisCommandEngine {
+              private static final Locale TR = new Locale("tr", "TR");
+              private static MediaRecorder activeRecorder = null;
+              private static String activeRecordPath = null;
+
+              public static boolean isRecordingAudio() {
+                  return activeRecorder != null;
+              }
+
+              public static String tryExecute(Context ctx, String rawText) {
+                  if (rawText == null) return "";
+                  String text = rawText.trim();
+                  if (text.isEmpty()) return "";
+                  String lower = text.toLowerCase(TR).trim();
+
+                  // 1. Ses Kaydı Başlat / Durdur (Ekran kapalıyken bile çalışır)
+                  if (lower.contains("ses kaydı") || lower.contains("ses kaydını") || lower.contains("kayda başla") || lower.contains("kaydı durdur") || lower.contains("kaydı bitir")) {
+                      if (lower.contains("durdur") || lower.contains("bitir") || lower.contains("kapat")) {
+                          return stopAudioRecording();
+                      }
+                      if (lower.contains("başlat") || lower.contains("baslat") || lower.contains("başla") || lower.contains("aç")) {
+                          return startAudioRecording(ctx);
+                      }
+                  }
+
+                  // 2. Pil Durumu, Saat ve Tarih (Çevrimdışı & Kilit ekranında anında okur)
+                  if (lower.contains("şarjım") || lower.contains("sarjim") || lower.contains("pil durumu") || lower.contains("batarya")) {
+                      BatteryManager bm = (BatteryManager) ctx.getSystemService(Context.BATTERY_SERVICE);
+                      if (bm != null) {
+                          int pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                          boolean charging = bm.isCharging();
+                          return "Pil seviyesi yüzde " + pct + (charging ? ", şu an şarj oluyor." : ".");
+                      }
+                  }
+                  if (lower.equals("saat kaç") || lower.contains("saat kaç oldu") || lower.equals("saati söyle")) {
+                      String now = new SimpleDateFormat("HH:mm", TR).format(new Date());
+                      return "Saat şu an " + now + ".";
+                  }
+                  if (lower.contains("bugün günlerden ne") || lower.contains("bugünün tarihi") || lower.equals("tarih ne")) {
+                      String d = new SimpleDateFormat("d MMMM yyyy EEEE", TR).format(new Date());
+                      return "Bugün " + d + ".";
+                  }
+
+                  // 3. Hızlı Sesli Not Alma / Okuma
+                  if (lower.startsWith("not al ") || lower.startsWith("not et ") || lower.startsWith("not kaydet ")) {
+                      String note = text.replaceFirst("(?i)^(not al|not et|not kaydet)\\s+", "").trim();
+                      if (!note.isEmpty()) return saveQuickNote(ctx, note);
+                  }
+                  if (lower.contains("notlarımı oku") || lower.contains("notları oku")) {
+                      return readQuickNotes(ctx);
+                  }
+
+                  // 4. Google Play'den Uygulama İndirme ("PUBG indir", "WhatsApp yükle")
+                  if (lower.endsWith(" indir") || lower.endsWith(" yükle") || lower.endsWith(" yukle")
+                          || lower.contains("play store") || lower.contains("google play")) {
+                      String appQ = lower
+                          .replaceAll("google play'den|google playden|google play|play store'dan|play storedan|play store|uygulamasını|uygulamasini|uygulama|indir|yükle|yukle|aç|ac", "")
+                          .trim();
+                      if (!appQ.isEmpty()) {
+                          Intent market = new Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=" + Uri.encode(appQ) + "&c=apps"));
+                          if (!startActivitySafe(ctx, market)) {
+                              startActivitySafe(ctx, new Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/search?q=" + Uri.encode(appQ) + "&c=apps")));
+                          }
+                          return "Google Play'de " + appQ + " açılıyor. Yükle butonuna dokunabilirsiniz.";
+                      } else {
+                          Intent market = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.android.vending"));
+                          startActivitySafe(ctx, market);
+                          return "Google Play Store açılıyor.";
+                      }
+                  }
+
+                  // 5. Kamera / Video / Selfie
+                  if (lower.contains("video çek") || lower.contains("video cek") || lower.contains("video kaydı")) {
+                      startActivitySafe(ctx, new Intent(MediaStore.INTENT_ACTION_VIDEO_CAMERA));
+                      return "Video kamerası açılıyor.";
+                  }
+                  if (lower.contains("selfie") || lower.contains("özçekim") || lower.contains("ön kamera")) {
+                      Intent cam = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
+                      cam.putExtra("android.intent.extras.CAMERA_FACING", 1);
+                      cam.putExtra("android.intent.extra.USE_FRONT_CAMERA", true);
+                      startActivitySafe(ctx, cam);
+                      return "Ön kamera açılıyor.";
+                  }
+                  if (lower.contains("kamera") || lower.contains("fotoğraf çek") || lower.contains("fotograf cek")) {
+                      startActivitySafe(ctx, new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA));
+                      return "Kamera açılıyor.";
+                  }
+
+                  // 6. Fener / Flaş
+                  if (lower.contains("fener") || lower.contains("flaş") || lower.contains("flas")) {
+                      boolean turnOn = !(lower.contains("kapat") || lower.contains("söndür") || lower.contains("sondur"));
+                      return toggleFlashlight(ctx, turnOn);
+                  }
+
+                  // 7. Müzik / Medya Kontrolü
+                  if (lower.contains("müziği durdur") || lower.contains("muzigi durdur") || lower.contains("şarkıyı durdur") || lower.equals("duraklat")) {
+                      sendMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PAUSE);
+                      return "Medya duraklatıldı.";
+                  }
+                  if (lower.contains("müziği devam") || lower.contains("müziği başlat") || lower.contains("şarkıyı devam") || lower.equals("devam et")) {
+                      sendMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PLAY);
+                      return "Medya devam ediyor.";
+                  }
+                  if (lower.contains("sonraki şarkı") || lower.contains("şarkıyı geç") || lower.contains("sonraki parça")) {
+                      sendMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_NEXT);
+                      return "Sonraki parçaya geçildi.";
+                  }
+                  if (lower.contains("önceki şarkı") || lower.contains("önceki parça")) {
+                      sendMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+                      return "Önceki parçaya dönüldü.";
+                  }
+
+                  // 8. Ses & Zil Modu Kontrolü
+                  if (lower.contains("sessize al") || lower.contains("sesi kapat")) {
+                      AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                      if (am != null) am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, AudioManager.FLAG_SHOW_UI);
+                      return "Medya sesi kapatıldı.";
+                  }
+                  if (lower.contains("sesi aç") || lower.contains("sesi yükselt") || lower.contains("sesi artır")) {
+                      AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                      if (am != null) {
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
+                      }
+                      return "Ses yükseltildi.";
+                  }
+                  if (lower.contains("sesi kıs") || lower.contains("sesi azalt")) {
+                      AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                      if (am != null) {
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
+                      }
+                      return "Ses kısıldı.";
+                  }
+
+                  // 9. Sistem Ayarları (Wi-Fi, Bluetooth, Konum, Uçak Modu, Ekran, Mobil Veri)
+                  if (lower.contains("wifi") || lower.contains("wi-fi") || lower.contains("kablosuz")) {
+                      startActivitySafe(ctx, new Intent(Settings.ACTION_WIFI_SETTINGS));
+                      return "Wi-Fi ayarları açılıyor.";
+                  }
+                  if (lower.contains("bluetooth") || lower.contains("blutut")) {
+                      startActivitySafe(ctx, new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
+                      return "Bluetooth ayarları açılıyor.";
+                  }
+                  if (lower.contains("konum ayar") || lower.contains("gps")) {
+                      startActivitySafe(ctx, new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+                      return "Konum ayarları açılıyor.";
+                  }
+                  if (lower.contains("uçak modu") || lower.contains("ucak modu")) {
+                      startActivitySafe(ctx, new Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS));
+                      return "Uçak modu ayarları açılıyor.";
+                  }
+                  if (lower.contains("parlaklık") || lower.contains("ekran ayar")) {
+                      startActivitySafe(ctx, new Intent(Settings.ACTION_DISPLAY_SETTINGS));
+                      return "Ekran ayarları açılıyor.";
+                  }
+                  if (lower.contains("mobil veri") || lower.contains("hücresel")) {
+                      startActivitySafe(ctx, new Intent(Settings.ACTION_DATA_ROAMING_SETTINGS));
+                      return "Mobil veri ayarları açılıyor.";
+                  }
+
+                  // 10. Alarm & Zamanlayıcı
+                  if (lower.contains("alarm kur") || lower.contains("alarmı kur")) {
+                      return setAlarm(ctx, lower);
+                  }
+                  if (lower.contains("zamanlayıcı") || lower.contains("sayaç kur") || lower.contains("sayac kur")) {
+                      return setTimer(ctx, lower);
+                  }
+
+                  // 11. Harita / Navigasyon
+                  if (lower.contains("yol tarifi") || lower.contains("götür") || lower.contains("gotur") || lower.contains("haritada")) {
+                      String dest = lower
+                          .replaceAll("haritada|yol tarifi|ver|beni|götür|gotur|aç|ac|göster|goster|adresine|adresini", "")
+                          .trim();
+                      if (!dest.isEmpty()) {
+                          Intent nav = new Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + Uri.encode(dest)));
+                          nav.setPackage("com.google.android.apps.maps");
+                          if (!startActivitySafe(ctx, nav)) {
+                              startActivitySafe(ctx, new Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(dest))));
+                          }
+                          return dest + " için yol tarifi başlatılıyor.";
+                      }
+                  }
+
+                  // 12. YouTube & Google Arama
+                  if ((lower.contains("youtube'da") || lower.contains("youtubeda") || lower.contains("youtube da"))
+                          && (lower.contains("aç") || lower.contains("ara") || lower.contains("çal") || lower.contains("oynat"))) {
+                      String q = lower.replaceAll("youtube'da|youtubeda|youtube da|aç|ac|ara|çal|cal|oynat|dinle", "").trim();
+                      if (!q.isEmpty()) {
+                          Intent yt = new Intent(Intent.ACTION_SEARCH);
+                          yt.setPackage("com.google.android.youtube");
+                          yt.putExtra("query", q);
+                          if (!startActivitySafe(ctx, yt)) {
+                              startActivitySafe(ctx, new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))));
+                          }
+                          return "YouTube'da " + q + " aranıyor.";
+                      }
+                  }
+                  if ((lower.contains("google'da") || lower.contains("googleda") || lower.contains("google da")) && lower.contains("ara")) {
+                      String q = lower.replaceAll("google'da|googleda|google da|ara|bak", "").trim();
+                      if (!q.isEmpty()) {
+                          startActivitySafe(ctx, new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))));
+                          return "Google'da " + q + " aranıyor.";
+                      }
+                  }
+
+                  // 13. Web Sitesi Açma ("sahibinden.com aç")
+                  Matcher urlM = Pattern.compile("([a-z0-9-]+\\.(com|net|org|gov|edu|tr|com\\.tr))").matcher(lower);
+                  if (urlM.find() && (lower.contains("aç") || lower.contains("gir") || lower.contains("git"))) {
+                      String site = "https://" + urlM.group(1);
+                      startActivitySafe(ctx, new Intent(Intent.ACTION_VIEW, Uri.parse(site)));
+                      return urlM.group(1) + " açılıyor.";
+                  }
+
+                  // 14. WhatsApp Mesaj veya SMS Gönderme
+                  if ((lower.contains("whatsapp") || lower.contains("vatsap") || lower.contains("mesaj"))
+                          && (lower.contains("yaz") || lower.contains("gönder") || lower.contains("gonder") || lower.contains("at"))) {
+                      String res = handleMessaging(ctx, text, lower);
+                      if (!res.isEmpty()) return res;
+                  }
+
+                  // 15. Kişi veya Numara Arama ("Ahmet'i ara", "Annemi ara")
+                  if (lower.endsWith(" ara") || lower.endsWith(" arar mısın") || lower.endsWith(" ararmısın")
+                          || lower.contains("telefon et") || lower.contains("çağrı at") || lower.contains("cagri at")) {
+                      if (!lower.contains("google") && !lower.contains("youtube") && !lower.contains("internette")) {
+                          String target = lower
+                              .replaceAll("arar mısın|ararmısın|telefon et|çağrı at|cagri at", "")
+                              .replaceAll("\\bara$", "")
+                              .trim();
+                          if (!target.isEmpty()) return callContactOrNumber(ctx, target);
+                      }
+                  }
+
+                  // 16. Yüklü Herhangi Bir Uygulamayı Açma ("WhatsApp'a gir", "Instagramı aç")
+                  if (lower.endsWith(" aç") || lower.endsWith(" ac") || lower.endsWith(" gir")
+                          || lower.endsWith(" başlat") || lower.endsWith(" baslat")
+                          || lower.endsWith(" açar mısın") || lower.endsWith(" girer misin")) {
+                      String appTarget = lower
+                          .replaceAll("açar mısın|girer misin|başlat|baslat|aç|ac|gir", "")
+                          .replaceAll("uygulamasını|uygulamasini|uygulamasına|uygulamasina|uygulaması|uygulamasi", "")
+                          .trim();
+                      if (!appTarget.isEmpty()) {
+                          String res = openApp(ctx, appTarget);
+                          if (!res.isEmpty()) return res;
+                      }
+                  }
+
+                  return "";
+              }
+
+              private static String startAudioRecording(Context ctx) {
+                  if (activeRecorder != null) return "Ses kaydı zaten devam ediyor.";
+                  try {
+                      File dir = ctx.getExternalFilesDir(Environment.DIRECTORY_MUSIC);
+                      if (dir != null && !dir.exists()) dir.mkdirs();
+                      String fname = "jarvis_" + new SimpleDateFormat("yyyyMMdd_HHmmss", TR).format(new Date()) + ".m4a";
+                      File outFile = new File(dir, fname);
+                      activeRecordPath = outFile.getAbsolutePath();
+
+                      MediaRecorder mr = new MediaRecorder();
+                      mr.setAudioSource(MediaRecorder.AudioSource.MIC);
+                      mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                      mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                      mr.setAudioEncodingBitRate(128000);
+                      mr.setAudioSamplingRate(44100);
+                      mr.setOutputFile(activeRecordPath);
+                      mr.prepare();
+                      mr.start();
+                      activeRecorder = mr;
+                      return "Ses kaydı başlatıldı. Durdurmak için Jarvis ses kaydını durdur diyebilirsiniz.";
+                  } catch (Exception e) {
+                      activeRecorder = null;
+                      return "Ses kaydı başlatılamadı: " + e.getMessage();
+                  }
+              }
+
+              private static String stopAudioRecording() {
+                  if (activeRecorder == null) return "Aktif bir ses kaydı bulunmuyor.";
+                  try {
+                      activeRecorder.stop();
+                      activeRecorder.release();
+                  } catch (Exception ignored) {
+                  } finally {
+                      activeRecorder = null;
+                  }
+                  return "Ses kaydı durduruldu ve kaydedildi.";
+              }
+
+              private static String saveQuickNote(Context ctx, String note) {
+                  try {
+                      File f = new File(ctx.getFilesDir(), "jarvis_notes.txt");
+                      String ts = new SimpleDateFormat("dd.MM HH:mm", TR).format(new Date());
+                      FileOutputStream fos = new FileOutputStream(f, true);
+                      fos.write(("[" + ts + "] " + note + "\n").getBytes("UTF-8"));
+                      fos.close();
+                      return "Not kaydedildi: " + note;
+                  } catch (Exception e) {
+                      return "Not kaydedilemedi.";
+                  }
+              }
+
+              private static String readQuickNotes(Context ctx) {
+                  try {
+                      File f = new File(ctx.getFilesDir(), "jarvis_notes.txt");
+                      if (!f.exists()) return "Henüz kayıtlı bir notunuz yok.";
+                      BufferedReader br = new BufferedReader(new FileReader(f));
+                      StringBuilder sb = new StringBuilder();
+                      String line;
+                      while ((line = br.readLine()) != null) sb.append(line).append(". ");
+                      br.close();
+                      String out = sb.toString().trim();
+                      return out.isEmpty() ? "Henüz kayıtlı bir notunuz yok." : "Kayıtlı notlarınız: " + out;
+                  } catch (Exception e) {
+                      return "Notlar okunamadı.";
+                  }
+              }
+
+              private static void sendMediaKey(Context ctx, int keyCode) {
+                  AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                  if (am != null) {
+                      am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, keyCode));
+                      am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, keyCode));
+                  }
+              }
+
+              private static String callContactOrNumber(Context ctx, String target) {
+                  String digits = target.replaceAll("[^0-9+]", "");
+                  if (digits.length() >= 7) return placeCall(ctx, digits, digits);
+                  if (ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                      return "Rehber izni gerekli. Lütfen uygulama ayarlarından Kişiler iznini verin.";
+                  }
+                  String[] contact = findContactByName(ctx, target);
+                  if (contact == null) return "Rehberde '" + stripTurkishSuffix(target) + "' adında bir kişi bulunamadı.";
+                  return placeCall(ctx, contact[1], contact[0]);
+              }
+
+              private static String placeCall(Context ctx, String phone, String displayName) {
+                  String cleanPhone = phone.replaceAll("[^0-9+*#]", "");
+                  boolean canCall = ctx.checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED;
+                  Intent intent = new Intent(canCall ? Intent.ACTION_CALL : Intent.ACTION_DIAL);
+                  intent.setData(Uri.parse("tel:" + Uri.encode(cleanPhone)));
+                  startActivitySafe(ctx, intent);
+                  return displayName + " aranıyor.";
+              }
+
+              private static String handleMessaging(Context ctx, String raw, String lower) {
+                  boolean isWhatsApp = lower.contains("whatsapp") || lower.contains("vatsap");
+                  String cleaned = lower
+                      .replaceAll("whatsapp'tan|whatsapptan|whatsapp tan|whatsapp'a|whatsappa|whatsapp|vatsaptan|vatsap", "")
+                      .replaceAll("mesaj at|mesaj gönder|mesaj gonder|mesaj yaz|yaz|gönder|gonder|at", "|")
+                      .trim();
+                  String[] parts = cleaned.split("\\|");
+                  String target = parts.length > 0 ? parts[0].trim() : "";
+                  String body = parts.length > 1 ? parts[1].trim() : "";
+                  if (target.isEmpty()) return "";
+
+                  String[] contact = findContactByName(ctx, target);
+                  if (contact == null) return "";
+
+                  String phone = contact[1].replaceAll("[^0-9+]", "");
+                  if (isWhatsApp) {
+                      if (phone.startsWith("0")) phone = "90" + phone.substring(1);
+                      phone = phone.replace("+", "");
+                      String url = "https://api.whatsapp.com/send?phone=" + phone;
+                      try {
+                          if (!body.isEmpty()) url += "&text=" + URLEncoder.encode(body, "UTF-8");
+                      } catch (Exception ignored) {}
+                      startActivitySafe(ctx, new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                      return contact[0] + " için WhatsApp sohbeti açılıyor.";
+                  } else {
+                      Intent sms = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + phone));
+                      if (!body.isEmpty()) sms.putExtra("sms_body", body);
+                      startActivitySafe(ctx, sms);
+                      return contact[0] + " için mesaj ekranı açılıyor.";
+                  }
+              }
+
+              private static String openApp(Context ctx, String rawApp) {
+                  String q = normalizeTr(stripTurkishSuffix(rawApp));
+                  if (q.isEmpty()) return "";
+
+                  if (q.contains("ayar")) {
+                      startActivitySafe(ctx, new Intent(Settings.ACTION_SETTINGS));
+                      return "Ayarlar açılıyor.";
+                  }
+                  if (q.contains("telefon") || q.contains("arama")) {
+                      startActivitySafe(ctx, new Intent(Intent.ACTION_DIAL));
+                      return "Telefon açılıyor.";
+                  }
+
+                  String[][] known = {
+                      {"whatsapp", "com.whatsapp", "WhatsApp"},
+                      {"vatsap", "com.whatsapp", "WhatsApp"},
+                      {"instagram", "com.instagram.android", "Instagram"},
+                      {"youtube", "com.google.android.youtube", "YouTube"},
+                      {"spotify", "com.spotify.music", "Spotify"},
+                      {"tiktok", "com.zhiliaoapp.musically", "TikTok"},
+                      {"telegram", "org.telegram.messenger", "Telegram"},
+                      {"chrome", "com.android.chrome", "Chrome"},
+                      {"harita", "com.google.android.apps.maps", "Haritalar"},
+                      {"maps", "com.google.android.apps.maps", "Haritalar"},
+                      {"gmail", "com.google.android.gm", "Gmail"},
+                      {"twitter", "com.twitter.android", "X"},
+                      {"facebook", "com.facebook.katana", "Facebook"}
+                  };
+                  PackageManager pm = ctx.getPackageManager();
+                  for (String[] k : known) {
+                      if (q.contains(k[0])) {
+                          Intent launch = pm.getLaunchIntentForPackage(k[1]);
+                          if (launch != null && startActivitySafe(ctx, launch)) return k[2] + " açılıyor.";
+                      }
+                  }
+
+                  List<ApplicationInfo> apps = pm.getInstalledApplications(PackageManager.GET_META_DATA);
+                  String bestPkg = null;
+                  String bestLabel = null;
+                  int bestScore = 0;
+
+                  for (ApplicationInfo info : apps) {
+                      Intent launch = pm.getLaunchIntentForPackage(info.packageName);
+                      if (launch == null) continue;
+                      String label = pm.getApplicationLabel(info).toString();
+                      String normLabel = normalizeTr(label);
+                      int score = 0;
+                      if (normLabel.equals(q)) score = 100;
+                      else if (normLabel.startsWith(q) || q.startsWith(normLabel)) score = 70;
+                      else if (normLabel.contains(q) || q.contains(normLabel)) score = 45;
+                      if (score > bestScore) {
+                          bestScore = score;
+                          bestPkg = info.packageName;
+                          bestLabel = label;
+                      }
+                  }
+                  if (bestPkg != null) {
+                      Intent launch = pm.getLaunchIntentForPackage(bestPkg);
+                      if (launch != null && startActivitySafe(ctx, launch)) return bestLabel + " açılıyor.";
+                  }
+                  return "";
+              }
+
+              private static String[] findContactByName(Context ctx, String rawName) {
+                  String qFull = normalizeTr(rawName);
+                  String qClean = normalizeTr(stripTurkishSuffix(rawName));
+                  String bestName = null;
+                  String bestPhone = null;
+                  int bestScore = 0;
+
+                  Cursor cursor = null;
+                  try {
+                      cursor = ctx.getContentResolver().query(
+                          ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                          new String[]{
+                              ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                              ContactsContract.CommonDataKinds.Phone.NUMBER
+                          },
+                          null, null, null
+                      );
+                      if (cursor != null) {
+                          while (cursor.moveToNext()) {
+                              String name = cursor.getString(0);
+                              String num = cursor.getString(1);
+                              if (name == null || num == null) continue;
+                              String norm = normalizeTr(name);
+                              int score = 0;
+                              if (norm.equals(qClean) || norm.equals(qFull)) score = 100;
+                              else if (norm.startsWith(qClean) || qClean.startsWith(norm)) score = 80;
+                              else if (norm.contains(qClean) && qClean.length() >= 3) score = 60;
+                              else if (qFull.contains(norm) && norm.length() >= 3) score = 50;
+                              if (score > bestScore) {
+                                  bestScore = score;
+                                  bestName = name;
+                                  bestPhone = num;
+                              }
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (cursor != null) cursor.close();
+                  }
+                  return bestPhone != null ? new String[]{bestName, bestPhone} : null;
+              }
+
+              private static String toggleFlashlight(Context ctx, boolean on) {
+                  try {
+                      CameraManager cm = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+                      if (cm != null && cm.getCameraIdList().length > 0) {
+                          cm.setTorchMode(cm.getCameraIdList()[0], on);
+                          return on ? "Fener açıldı." : "Fener kapatıldı.";
+                      }
+                  } catch (Exception ignored) {}
+                  return "Fener kontrol edilemedi.";
+              }
+
+              private static String setAlarm(Context ctx, String lower) {
+                  Matcher m = Pattern.compile("(\\d{1,2})(?:[:.](\\d{2}))?").matcher(lower);
+                  if (m.find()) {
+                      int hour = Integer.parseInt(m.group(1));
+                      int min = m.group(2) != null ? Integer.parseInt(m.group(2)) : 0;
+                      Intent i = new Intent(AlarmClock.ACTION_SET_ALARM);
+                      i.putExtra(AlarmClock.EXTRA_HOUR, hour);
+                      i.putExtra(AlarmClock.EXTRA_MINUTES, min);
+                      i.putExtra(AlarmClock.EXTRA_SKIP_UI, false);
+                      startActivitySafe(ctx, i);
+                      return String.format(TR, "Saat %02d:%02d için alarm kuruluyor.", hour, min);
+                  }
+                  return "";
+              }
+
+              private static String setTimer(Context ctx, String lower) {
+                  Matcher m = Pattern.compile("(\\d+)").matcher(lower);
+                  if (m.find()) {
+                      int val = Integer.parseInt(m.group(1));
+                      int secs = lower.contains("saniye") ? val : (lower.contains("saat") ? val * 3600 : val * 60);
+                      Intent i = new Intent(AlarmClock.ACTION_SET_TIMER);
+                      i.putExtra(AlarmClock.EXTRA_LENGTH, secs);
+                      i.putExtra(AlarmClock.EXTRA_SKIP_UI, false);
+                      startActivitySafe(ctx, i);
+                      return val + (lower.contains("saniye") ? " saniye" : (lower.contains("saat") ? " saat" : " dakika")) + " zamanlayıcı kuruluyor.";
+                  }
+                  return "";
+              }
+
+              private static String stripTurkishSuffix(String s) {
+                  String out = s.trim();
+                  out = out.replaceAll("['’](a|e|i|ı|u|ü|ya|ye|yi|yı|yu|yü|da|de|ta|te|dan|den|tan|ten)$", "");
+                  out = out.replaceAll("(yi|yı|yu|yü|ya|ye)$", "");
+                  if (out.length() > 4) out = out.replaceAll("(i|ı|u|ü|a|e)$", "");
+                  return out.trim();
+              }
+
+              private static String normalizeTr(String s) {
+                  return s.toLowerCase(TR)
+                      .replace('ç', 'c').replace('ğ', 'g').replace('ı', 'i')
+                      .replace('İ', 'i').replace('ö', 'o').replace('ş', 's').replace('ü', 'u')
+                      .replaceAll("[^a-z0-9 ]", " ").replaceAll("\\s+", " ").trim();
+              }
+
+              private static boolean startActivitySafe(Context ctx, Intent intent) {
+                  try {
+                      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      ctx.startActivity(intent);
+                      return true;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/jarvis/personalai/JarvisBackgroundService.java
+          package com.jarvis.personalai;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.speech.RecognitionListener;
+          import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
+          import android.speech.tts.TextToSpeech;
+          import java.util.ArrayList;
+          import java.util.Locale;
+
+          public class JarvisBackgroundService extends Service {
+              private static final String CHANNEL_ID = "jarvis_bg_channel";
+              private SpeechRecognizer speechRecognizer;
+              private Handler mainHandler;
+              private TextToSpeech tts;
+              private PowerManager.WakeLock wakeLock;
+              private boolean isListening = false;
+              private boolean isDestroyed = false;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  mainHandler = new Handler(Looper.getMainLooper());
+                  try {
+                      PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                      if (pm != null) {
+                          wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Jarvis::VoiceWakeLock");
+                          wakeLock.acquire();
+                      }
+                  } catch (Exception ignored) {}
+
+                  tts = new TextToSpeech(this, status -> {
+                      if (status == TextToSpeech.SUCCESS) tts.setLanguage(new Locale("tr", "TR"));
+                  });
+                  createSilentChannel();
+                  Notification notification = buildNotification();
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                  } else {
+                      startForeground(101, notification);
+                  }
+                  mainHandler.postDelayed(this::startWakeWordLoop, 1500);
+              }
+
+              private void createSilentChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel ch = new NotificationChannel(
+                          CHANNEL_ID, "J.A.R.V.I.S. Arka Plan", NotificationManager.IMPORTANCE_LOW
+                      );
+                      ch.setSound(null, null);
+                      ch.enableVibration(false);
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm != null) nm.createNotificationChannel(ch);
+                  }
+              }
+
+              private Notification buildNotification() {
+                  Intent openIntent = new Intent(this, MainActivity.class);
+                  openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  PendingIntent pi = PendingIntent.getActivity(
+                      this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                  );
+                  Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                      ? new Notification.Builder(this, CHANNEL_ID)
+                      : new Notification.Builder(this);
+                  return builder
+                      .setContentTitle("J.A.R.V.I.S. 7/24 Aktif")
+                      .setContentText("'Jarvis' diyerek komut verebilirsiniz")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentIntent(pi)
+                      .setOngoing(true)
+                      .build();
+              }
+
+              private void speak(String msg) {
+                  if (tts != null && msg != null && !msg.isEmpty()) {
+                      tts.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "jarvis_tts");
+                  }
+              }
+
+              private void startWakeWordLoop() {
+                  if (isDestroyed || isListening) return;
+                  if (JarvisCommandEngine.isRecordingAudio()) {
+                      mainHandler.postDelayed(this::startWakeWordLoop, 3000);
+                      return;
+                  }
+                  try {
+                      if (!SpeechRecognizer.isRecognitionAvailable(this)) return;
+                      if (speechRecognizer == null) {
+                          speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                          speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                              @Override public void onReadyForSpeech(Bundle params) { isListening = true; }
+                              @Override public void onBeginningOfSpeech() {}
+                              @Override public void onRmsChanged(float rmsdB) {}
+                              @Override public void onBufferReceived(byte[] buffer) {}
+                              @Override public void onEndOfSpeech() { isListening = false; }
+                              @Override public void onError(int error) {
+                                  isListening = false;
+                                  if (!isDestroyed) mainHandler.postDelayed(JarvisBackgroundService.this::startWakeWordLoop, 1500);
+                              }
+                              @Override public void onResults(Bundle results) {
+                                  isListening = false;
+                                  ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                                  long delay = 900;
+                                  if (matches != null && !matches.isEmpty()) {
+                                      delay = handleTranscript(matches.get(0));
+                                  }
+                                  if (!isDestroyed) mainHandler.postDelayed(JarvisBackgroundService.this::startWakeWordLoop, delay);
+                              }
+                              @Override public void onPartialResults(Bundle partialResults) {}
+                              @Override public void onEvent(int eventType, Bundle params) {}
+                          });
+                      }
+                      Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                      intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                      intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR");
+                      intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+                      speechRecognizer.startListening(intent);
+                  } catch (Exception e) {
+                      isListening = false;
+                      mainHandler.postDelayed(this::startWakeWordLoop, 3000);
+                  }
+              }
+
+              private long handleTranscript(String raw) {
+                  String lower = raw.toLowerCase(new Locale("tr", "TR")).trim();
+                  boolean hasWake = lower.contains("jarvis") || lower.contains("carvis")
+                      || lower.contains("yarvis") || lower.contains("garvis") || lower.contains("açığa çık");
+                  if (!hasWake) return 800;
+
+                  String cmd = lower
+                      .replaceAll("^(hey |selam |merhaba )?(jarvis|carvis|yarvis|garvis)[,.:!? ]*", "")
+                      .replaceAll("(jarvis|carvis|yarvis|garvis)", "")
+                      .trim();
+
+                  if (cmd.isEmpty() || cmd.equals("açığa çık")) {
+                      speak("Efendim?");
+                      openMainApp(null);
+                      return 3000;
+                  }
+
+                  String localResult = JarvisCommandEngine.tryExecute(this, cmd);
+                  if (localResult != null && !localResult.isEmpty()) {
+                      speak(localResult);
+                      return 2500;
+                  }
+
+                  openMainApp(cmd);
+                  return 3500;
+              }
+
+              private void openMainApp(String forwardCmd) {
+                  Intent wake = new Intent(this, MainActivity.class);
+                  wake.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  if (forwardCmd != null && !forwardCmd.isEmpty()) {
+                      wake.putExtra("EXTRA_VOICE_CMD", forwardCmd);
+                  }
+                  startActivity(wake);
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  return START_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  isDestroyed = true;
+                  if (speechRecognizer != null) speechRecognizer.destroy();
+                  if (tts != null) { tts.stop(); tts.shutdown(); }
+                  if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) { return null; }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/jarvis/personalai/BootReceiver.java
+          package com.jarvis.personalai;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  if (Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
+                      Intent serviceIntent = new Intent(context, JarvisBackgroundService.class);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          context.startForegroundService(serviceIntent);
+                      } else {
+                          context.startService(serviceIntent);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/jarvis/personalai/MainActivity.java
+          package com.jarvis.personalai;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
+          import java.util.ArrayList;
+          import java.util.List;
+
           public class MainActivity extends Activity {
               private WebView webView;
-              @SuppressLint("SetJavaScriptEnabled")
+              private String pendingVoiceCmd = null;
+
+              private class AndroidBridge {
+                  @JavascriptInterface
+                  public String executeCommand(String command) {
+                      return JarvisCommandEngine.tryExecute(MainActivity.this, command);
+                  }
+              }
+
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 101);
+                  if (Build.VERSION.SDK_INT >= 27) {
+                      setShowWhenLocked(true);
+                      setTurnScreenOn(true);
                   }
+                  requestAllPermissions();
+                  startJarvisService();
+
                   webView = new WebView(this);
                   setContentView(webView);
-                  WebSettings ws = webView.getSettings();
-                  ws.setJavaScriptEnabled(true);
-                  ws.setDomStorageEnabled(true);
-                  ws.setMediaPlaybackRequiresUserGesture(false);
-                  ws.setAllowFileAccess(true);
-                  webView.setWebViewClient(new WebViewClient());
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+
+                  webView.addJavascriptInterface(new AndroidBridge(), "JarvisAndroid");
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          if (pendingVoiceCmd != null) {
+                              String cmd = pendingVoiceCmd;
+                              pendingVoiceCmd = null;
+                              forwardCommandToWeb(cmd);
+                          }
+                      }
+                  });
                   webView.setWebChromeClient(new WebChromeClient() {
                       @Override
                       public void onPermissionRequest(final PermissionRequest request) {
                           runOnUiThread(() -> request.grant(request.getResources()));
                       }
                   });
+
+                  if (getIntent() != null) {
+                      pendingVoiceCmd = getIntent().getStringExtra("EXTRA_VOICE_CMD");
+                  }
                   webView.loadUrl("file:///android_asset/index.html");
               }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  if (intent != null) {
+                      String cmd = intent.getStringExtra("EXTRA_VOICE_CMD");
+                      if (cmd != null && !cmd.isEmpty()) forwardCommandToWeb(cmd);
+                  }
+              }
+
+              private void forwardCommandToWeb(String cmd) {
+                  if (webView == null) return;
+                  String escaped = cmd.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
+                  webView.post(() -> webView.evaluateJavascript("if(window.quickSend){window.quickSend('" + escaped + "');}", null));
+              }
+
+              private void requestAllPermissions() {
+                  List<String> needed = new ArrayList<>();
+                  String[] perms = {
+                      Manifest.permission.RECORD_AUDIO,
+                      Manifest.permission.READ_CONTACTS,
+                      Manifest.permission.CALL_PHONE
+                  };
+                  for (String p : perms) {
+                      if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) needed.add(p);
+                  }
+                  if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      needed.add(Manifest.permission.POST_NOTIFICATIONS);
+                  }
+                  if (!needed.isEmpty()) requestPermissions(needed.toArray(new String[0]), 1001);
+              }
+
+              private void startJarvisService() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                      Intent serviceIntent = new Intent(this, JarvisBackgroundService.class);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(serviceIntent);
+                      } else {
+                          startService(serviceIntent);
+                      }
+                  }
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == 1001) startJarvisService();
+              }
+
               @Override
               public void onBackPressed() {
-                  if (webView != null && webView.canGoBack()) webView.goBack();
-                  else super.onBackPressed();
+                  moveTaskToBack(true);
               }
           }
           EOF
+
+          python3 - << 'PYEOF'
+          path = "app/src/main/assets/index.html"
+          with open(path, "r", encoding="utf-8") as f:
+              html = f.read()
+          hook = """      if (window.JarvisAndroid && typeof window.JarvisAndroid.executeCommand === 'function') {
+                  const localAction = window.JarvisAndroid.executeCommand(clean);
+                  if (localAction) {
+                    appendMsg('user', clean);
+                    msgInput.value = '';
+                    appendMsg('assistant', localAction);
+                    speakBrowser(localAction);
+                    statusText.textContent = 'Hazır';
+                    return;
+                  }
+                }
+          """
+          marker = "      appendMsg('user', clean);"
+          if "window.JarvisAndroid" not in html and marker in html:
+              html = html.replace(marker, hook + "\n" + marker, 1)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(html)
+          PYEOF
+
       - uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
-      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.7'
+
       - name: Build APK
         working-directory: jarvis_android_apk_builder
         run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: JARVIS-Android-APK
           path: jarvis_android_apk_builder/app/build/outputs/apk/debug/app-debug.apk
