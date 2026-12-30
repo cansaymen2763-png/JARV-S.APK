@@ -12,10 +12,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-      - run: unzip -o jarvis_ultra_v6_builder.zip
+      - run: for f in *ultra_v6*; do unzip -o "$f"; done
       - working-directory: jarvis_android_apk_builder
         run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: JARVIS-Android-APK
           path: "**/app-debug.apk"
+
